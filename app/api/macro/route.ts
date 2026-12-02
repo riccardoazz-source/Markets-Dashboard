@@ -1163,18 +1163,20 @@ async function fetchUSTreasuryReal(
       return await res.text();
     } catch { return null; } finally { clearTimeout(t); }
   };
-  // For list mode / recent: try current year, then prior year
-  const now = new Date();
-  for (const yr of [now.getFullYear(), now.getFullYear() - 1]) {
+  // Every year the window touches, fetched in PARALLEL — one ~250-row file each.
+  //
+  // This used to return as soon as the current year parsed, so a 10Y or MAX chart of the
+  // real yield got a few months; and its last resort was the all/all file, every curve
+  // since 2003 in one download, the same request that once made the Bonds tab time out.
+  // The real curve starts in 2003, so that is the floor.
+  const now = new Date().getFullYear();
+  const fromYear = Math.max(2003, fromDate ? parseInt(fromDate.slice(0, 4), 10) || now - 1 : now - 1);
+  const years = Array.from({ length: now - fromYear + 1 }, (_, i) => fromYear + i);
+  const parts = await Promise.all(years.map(async yr => {
     const csv = await tryUrl(buildTreasuryUrl(yr, true));
-    if (!csv || csv.length < 50) continue;
-    const pts = parseTreasuryCsv(csv, col, fromDate);
-    if (pts.length) return pts;
-  }
-  // Fall back to full history
-  const csv = await tryUrl(buildTreasuryUrl(undefined, true));
-  if (!csv || csv.length < 50) return [];
-  return parseTreasuryCsv(csv, col, fromDate);
+    return csv && csv.length >= 50 ? parseTreasuryCsv(csv, col, fromDate) : [];
+  }));
+  return parts.flat().sort((a, b) => a.date.localeCompare(b.date));
 }
 
 // ---------- World Bank API (GDP fallback, annual) ----------
@@ -1959,17 +1961,24 @@ async function fetchMacroSeries(
   // All remaining sources in parallel. Timeouts bumped from list-mode defaults
   // (2-5s) to 8s so MAX timeframe requests have time to download full-history
   // CSVs (CPI has ~950 monthly rows back to 1947).
+  // Each source gets a deadline. Promise.all waits for the SLOWEST, so one source that
+  // dawdles held the whole answer: a series could have FRED's data in hand at two seconds
+  // and still spin until DBnomics' second URL timed out. Past the deadline a source counts
+  // as having returned nothing, and the answer goes out with whatever did arrive.
+  const DEADLINE = 15_000;
+  const capped = (p: Promise<Pts>): Promise<Pts> =>
+    Promise.race([p.catch(() => [] as Pts), new Promise<Pts>(r => setTimeout(() => r([]), DEADLINE))]);
   const [fred, dbnomics, treasury, yahoo, ecb, bls] = await Promise.all([
-    fetchFRED(fredId, fromDate, 8_000),
-    fetchDBnomicsFRED(fredId, fromDate, 8_000),
-    TREASURY_COL[fredId] ? fetchUSTreasury(fredId, fromDate, 6_000)
+    capped(fetchFRED(fredId, fromDate, 8_000)),
+    capped(fetchDBnomicsFRED(fredId, fromDate, 8_000)),
+    capped(TREASURY_COL[fredId] ? fetchUSTreasury(fredId, fromDate, 6_000)
       // The REAL curve, for DFII10: same Treasury file family as the nominal one, so the
       // real yield has an official no-key source behind FRED and DBnomics too.
       : TREASURY_REAL_COL[fredId] ? fetchUSTreasuryReal(fredId, fromDate, 6_000)
-      : Promise.resolve<Pts>([]),
-    yahooSym             ? fetchYahooYield(yahooSym, fromDate)      : Promise.resolve<Pts>([]),
-    fredId === 'ECBDFR'  ? fetchECBRate(fromDate, 8_000)            : Promise.resolve<Pts>([]),
-    blsSym               ? fetchBLS(blsSym, fromDate, 8_000)        : Promise.resolve<Pts>([]),
+      : Promise.resolve<Pts>([])),
+    capped(yahooSym             ? fetchYahooYield(yahooSym, fromDate)      : Promise.resolve<Pts>([])),
+    capped(fredId === 'ECBDFR'  ? fetchECBRate(fromDate, 8_000)            : Promise.resolve<Pts>([])),
+    capped(blsSym               ? fetchBLS(blsSym, fromDate, 8_000)        : Promise.resolve<Pts>([])),
   ]);
 
   if (fred.length)     { console.log(`[macro] ${fredId} FRED (${fred.length})`);       return fred; }
