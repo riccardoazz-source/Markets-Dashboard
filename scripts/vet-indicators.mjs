@@ -2167,6 +2167,25 @@ ok('a series entirely before the boundary keeps only its last point',
   ok('a series at or below zero is differenced, never divided by',
      K.toChangeRows([{ period: 'a', values: [0] }, { period: 'b', values: [1] }], [true], false)[0].values[0] === 1 &&
      K.toChangeRows([{ period: 'a', values: [0] }, { period: 'b', values: [1] }], [false], false).length === 0);
+  // Step. A monthly change is month-end close against the previous month-end close.
+  {
+    const days = [];
+    for (let i = 0; i < 70; i++) days.push(new Date(Date.UTC(2026, 0, 1) + i * 864e5).toISOString().slice(0, 10));
+    // A ramps inside each month and resets; its month-END values are 31, 59, 70.
+    const A = days.map(date => ({ date, close: 100 + Number(date.slice(8, 10)) }));
+    const B = days.map((date, i) => ({ date, close: 50 + i }));
+    const m = K.correlationMatrix([{ symbol: 'A', data: A }, { symbol: 'B', data: B }], { step: 'M' });
+    ok('a monthly step measures month-end to month-end', m.cadence === 'M' && m.usedData.length === 2 &&
+       Math.abs(m.usedData[0].values[0] - ((128 / 131 - 1) * 100)) < 1e-9, JSON.stringify(m.usedData[0]));
+    ok('…a weekly step buckets by week', K.correlationMatrix([{ symbol: 'A', data: A }, { symbol: 'B', data: B }], { step: 'W' }).cadence === 'W');
+    ok('…auto keeps the finest the data allow', K.correlationMatrix([{ symbol: 'A', data: A }, { symbol: 'B', data: B }]).cadence === 'D');
+    // There is no daily CPI: a monthly series forces a monthly step, and says so.
+    const monthly = ['2025-10-01', '2025-11-01', '2025-12-01', '2026-01-01', '2026-02-01', '2026-03-01']
+      .map((date, i) => ({ date, close: 3 + i * 0.1 }));
+    const raised = K.correlationMatrix([{ symbol: 'A', data: A }, { symbol: 'CPI', data: monthly }], { step: 'D' });
+    ok('a step finer than the sparsest series is raised to it', raised.cadence === 'M' && raised.stepRaised === true);
+    ok('…and auto does not report a raise', K.correlationMatrix([{ symbol: 'A', data: A }, { symbol: 'CPI', data: monthly }]).stepRaised === false);
+  }
   ok('a zero or negative level forces points automatically',
      K.correlationMatrix([{ symbol: 'S', data: dates.map((date, i) => ({ date, close: i % 2 ? -0.5 : 0.5 })) },
                           { symbol: 'A', data: a }]).diffCols[0] === true);

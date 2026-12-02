@@ -390,7 +390,7 @@ export function computeAssetIRR(
 // (this file imports date-fns, which the harness cannot resolve). Re-exported here so
 // every existing import keeps working.
 export { pearson, spearman, toChangeRows, correlationMatrix } from './correlation';
-export type { CorrBasis, CorrAlignedRow } from './correlation';
+export type { CorrBasis, CorrStep, CorrAlignedRow } from './correlation';
 
 export function timeframeLabel(tf: Timeframe): string {
   const labels: Record<Timeframe, string> = {

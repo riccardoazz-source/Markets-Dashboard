@@ -9,7 +9,7 @@ import { CompareAsset, HistoricalPoint, Timeframe } from '@/lib/types';
 import {
   pctChangeFromStart, calculateCAGR, formatPercent, colorForPercent,
   CHART_COLORS, getTimeframeStart, buildTotalReturnSeries, computeAssetIRR,
-  correlationMatrix, extendToToday, CorrAlignedRow, pearson, type CorrBasis,
+  correlationMatrix, extendToToday, CorrAlignedRow, pearson, type CorrBasis, type CorrStep,
 } from '@/lib/utils';
 import { TimeframeSelector } from '@/components/ui/TimeframeSelector';
 import { CompareChart } from '@/components/charts/CompareChart';
@@ -172,6 +172,8 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
   const [timeframe, setTimeframe] = useState<Timeframe>('1Y');
   // Changes by default: correlating LEVELS makes any two trending series look related.
   const [corrBasis, setCorrBasis] = useState<CorrBasis>('changes');
+  // The step the moves are measured over. Auto = the coarsest the selected series allow.
+  const [corrStep, setCorrStep] = useState<CorrStep>('auto');
   const [customRange, setCustomRange] = useState<{ from: string; to: string } | null>(null);
   const [activeAssetClass, setActiveAssetClass] = useState<string | null>(null);
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>(() => {
@@ -782,7 +784,7 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
         ...series.map(x => x.symbol).filter(sym =>
           isGovtSymbol(sym) || (isBondSymbol(sym) && parseBondSymbol(sym)?.kind === 'bucket')),
       ]);
-      const base = correlationMatrix(series, { basis: corrBasis, diffSymbols });
+      const base = correlationMatrix(series, { basis: corrBasis, diffSymbols, step: corrStep });
 
       // ── Dummy / event indicators: correlate against RETURNS, not levels ──────
       // Spearman on price LEVELS is ~0 for sparse dummies — events at every price
@@ -819,10 +821,10 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
       return {
         labels: [], matrix: [] as (number | null)[][], sampleCount: 0,
         alignedData: [] as CorrAlignedRow[], usedData: [] as CorrAlignedRow[],
-        basis: corrBasis, cadence: 'D' as const, diffCols: [] as boolean[],
+        basis: corrBasis, cadence: 'D' as const, stepRaised: false, diffCols: [] as boolean[],
       };
     }
-  }, [allAssets, corrBasis]);
+  }, [allAssets, corrBasis, corrStep]);
 
   return (
     <div className="space-y-4" data-print-root>
@@ -1147,6 +1149,9 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
               basis={correl.basis}
               onBasis={setCorrBasis}
               cadence={correl.cadence}
+              step={corrStep}
+              onStep={setCorrStep}
+              stepRaised={correl.stepRaised}
               diffCols={correl.diffCols}
               names={Object.fromEntries(allAssets.map(a => [a.symbol, a.name]))}
               hasIndicators={correl.labels.some(l => INDICATOR_CORR_IDS.has(l))}
@@ -1308,7 +1313,11 @@ function corrStrength(v: number): { label: string; bg: string; text: string } {
 
 function CorrelationMatrix({
   labels, matrix, sampleCount, alignedData, names, hasIndicators, basis, onBasis, cadence, diffCols,
+  step, onStep, stepRaised,
 }: {
+  step: CorrStep;
+  onStep: (s: CorrStep) => void;
+  stepRaised: boolean;
   labels: string[];
   matrix: (number | null)[][];
   sampleCount: number;
@@ -1320,7 +1329,7 @@ function CorrelationMatrix({
   cadence: 'D' | 'W' | 'M';
   diffCols: boolean[];
 }) {
-  const step = cadence === 'M' ? 'monthly' : cadence === 'W' ? 'weekly' : 'daily';
+  const stepWord = cadence === 'M' ? 'monthly' : cadence === 'W' ? 'weekly' : 'daily';
   const [showData, setShowData] = useState(false);
 
   // Show most recent first
@@ -1341,10 +1350,27 @@ function CorrelationMatrix({
                 </button>
               ))}
             </div>
+            {/* The step: daily moves are noisy, a monthly move is the change over the
+                month — month-end close against the previous month-end close. */}
+            <div className="flex rounded-md border border-border overflow-hidden text-[10px] font-semibold">
+              {([['auto', 'Auto'], ['D', 'Daily'], ['W', 'Weekly'], ['M', 'Monthly']] as [CorrStep, string][]).map(([k, lbl]) => (
+                <button key={k} onClick={() => onStep(k)}
+                  className={clsx('px-2 py-0.5 transition-colors',
+                    step === k ? 'bg-accent/25 text-white' : 'text-gray-500 hover:text-gray-300')}>
+                  {lbl}
+                </button>
+              ))}
+            </div>
           </div>
+          {stepRaised && (
+            <p className="text-[10px] text-amber-300/80 mt-1">
+              Measured {stepWord} instead of {step === 'D' ? 'daily' : 'weekly'}: one of the series is only published
+              {' '}{stepWord}, so a finer step does not exist for it.
+            </p>
+          )}
           <p className="text-[10px] text-gray-500 mt-0.5">
             {basis === 'changes'
-              ? `${sampleCount} ${step} changes · Pearson · green = move together, red = move opposite`
+              ? `${sampleCount} ${stepWord} changes · Pearson · green = move together, red = move opposite`
               : `${sampleCount} periods · Spearman on levels · green = positive, red = negative`}
           </p>
           <p className="text-[10px] text-gray-600 mt-1 max-w-xl leading-snug">

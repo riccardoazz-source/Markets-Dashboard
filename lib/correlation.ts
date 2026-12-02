@@ -72,6 +72,12 @@ export interface CorrAlignedRow { period: string; values: number[] }
 // itself is the point (a spread, a ratio someone trades).
 export type CorrBasis = 'changes' | 'levels';
 
+/** Daily changes are noisy: two related assets can disagree day to day and agree month to
+ *  month. A coarser step measures the move over the week or month — last close of the
+ *  period against the last close of the one before — which is the relationship most
+ *  people mean. */
+export type CorrStep = 'auto' | 'D' | 'W' | 'M';
+
 /**
  * Period-on-period changes of aligned rows.
  *
@@ -108,18 +114,27 @@ export function toChangeRows(
 
 export function correlationMatrix(
   series: { symbol: string; data: HistoricalPoint[] }[],
-  opts: { basis?: CorrBasis; diffSymbols?: Set<string> } = {},
+  opts: {
+    basis?: CorrBasis; diffSymbols?: Set<string>;
+    /** The step to measure on. 'auto' (default) = the coarsest the series allow. A finer
+     *  step than the sparsest series is impossible — there is no daily CPI — so a request
+     *  finer than that is raised to it, and `stepRaised` says so. */
+    step?: CorrStep;
+  } = {},
 ): {
   labels: string[]; matrix: (number | null)[][]; sampleCount: number; alignedData: CorrAlignedRow[];
   /** The rows actually correlated — the changes on that basis, the levels otherwise. */
   usedData: CorrAlignedRow[]; basis: CorrBasis; cadence: 'D' | 'W' | 'M';
+  /** The step asked for was finer than the sparsest series, and was raised to `cadence`. */
+  stepRaised: boolean;
   /** Which columns were differenced in points rather than percent. */
   diffCols: boolean[];
 } {
   const basis: CorrBasis = opts.basis ?? 'changes';
   const labels = series.map(s => s.symbol);
   const empty = { labels, matrix: [] as (number | null)[][], sampleCount: 0, alignedData: [] as CorrAlignedRow[],
-    usedData: [] as CorrAlignedRow[], basis, cadence: 'D' as const, diffCols: labels.map(() => false) };
+    usedData: [] as CorrAlignedRow[], basis, cadence: 'D' as 'D' | 'W' | 'M', stepRaised: false,
+    diffCols: labels.map(() => false) };
   if (series.length === 0) return empty;
 
   // ── Cadence detection ─────────────────────────────────────────────────────
@@ -137,9 +152,14 @@ export function correlationMatrix(
     return med <= 3 ? 'D' : med <= 10 ? 'W' : 'M';
   }
   const cadenceOrder = { D: 0, W: 1, M: 2 };
-  const cadence: 'D' | 'W' | 'M' = series
+  const detected: 'D' | 'W' | 'M' = series
     .map(s => toCadence(medianSpacingDays(s.data)))
     .reduce((coarsest, c) => cadenceOrder[c] > cadenceOrder[coarsest] ? c : coarsest, 'D' as 'D' | 'W' | 'M');
+  const requested = opts.step ?? 'auto';
+  // The step actually used: what was asked for, but never finer than the data allow.
+  const cadence: 'D' | 'W' | 'M' =
+    requested === 'auto' || cadenceOrder[requested] < cadenceOrder[detected] ? detected : requested;
+  const stepRaised = requested !== 'auto' && cadence !== requested;
 
   // ── Bucket key ────────────────────────────────────────────────────────────
   function bucketKey(date: string): string {
@@ -183,7 +203,7 @@ export function correlationMatrix(
   const validKeys = allKeys.filter(k => filled.every(m => m.has(k)));
 
   if (validKeys.length < 3) {
-    return { ...empty, matrix: labels.map(() => labels.map(() => null)), cadence };
+    return { ...empty, matrix: labels.map(() => labels.map(() => null)), cadence, stepRaised };
   }
 
   // ── Aligned value arrays, then drop any row with invalid values ─────────
@@ -225,6 +245,6 @@ export function correlationMatrix(
       }
     }
   }
-  return { labels, matrix, sampleCount: usedData.length, alignedData, usedData, basis, cadence, diffCols };
+  return { labels, matrix, sampleCount: usedData.length, alignedData, usedData, basis, cadence, stepRaised, diffCols };
 }
 
