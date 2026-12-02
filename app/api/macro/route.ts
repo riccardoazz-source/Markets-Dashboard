@@ -1075,8 +1075,12 @@ function buildTreasuryUrl(year?: number, real = false): string {
 function parseTreasuryCsv(csv: string, col: string, fromDate?: string) {
   const lines = csv.trim().split('\n');
   if (lines.length < 2) return [];
-  const headers = lines[0].split(',').map(h => h.trim().replace(/"/g, ''));
-  const colIdx = headers.indexOf(col);
+  // Matched case- and space-insensitively. The nominal curve labels its columns "10 Yr";
+  // the REAL curve uses "10 YR". An exact match found the column in one file and never in
+  // the other, so the Treasury — the no-key source behind DFII10 — always returned empty.
+  const norm = (h: string) => h.replace(/"/g, '').replace(/\s+/g, ' ').trim().toUpperCase();
+  const headers = lines[0].split(',').map(norm);
+  const colIdx = headers.indexOf(norm(col));
   if (colIdx === -1) return [];
   const pts: { date: string; value: number }[] = [];
   for (let i = 1; i < lines.length; i++) {
@@ -2135,7 +2139,10 @@ export async function GET(req: NextRequest) {
         // of asking is to see WHICH door opens, and a combined answer hides that.
         probe('FRED direct (csv)', () => fetchFREDCsv(base, undefined, 8_000)),
         probe('FRED via reader proxy', () => fetchFREDViaReader(base, undefined, 8_000)),
+        probe('FRED API (key)', () => fetchFREDApi(base, undefined, 8_000)),
         probe('DBnomics', () => fetchDBnomicsFRED(base, undefined, 8_000)),
+        ...(TREASURY_COL[base] ? [probe('US Treasury (nominal curve)', () => fetchUSTreasury(base, '2016-01-01', 6_000))] : []),
+        ...(TREASURY_REAL_COL[base] ? [probe('US Treasury (real curve)', () => fetchUSTreasuryReal(base, '2016-01-01', 6_000))] : []),
         ...(blsSym ? [probe(`BLS (${blsSym})`, () => fetchBLS(blsSym, undefined, 8_000))] : []),
       ]),
       // What the app itself would get, through the same dispatch the charts use — so a
