@@ -23,7 +23,7 @@ import { join } from 'node:path';
 const out = mkdtempSync(join(tmpdir(), 'vet-'));
 execFileSync('npx', [
   'tsc', 'lib/indicators.ts', 'lib/rotationPhase.ts', 'lib/tradingview.ts', 'lib/config.ts',
-  'lib/volatility.ts', 'lib/phaseRuns.ts', 'lib/macroDerived.ts', 'lib/eventCalendar.ts', 'lib/eventCalendarData.ts', 'lib/gistMerge.ts', 'lib/windows.ts', 'lib/recapIdentity.ts', 'lib/eventIndicator.ts', 'lib/apifyCalendar.ts', 'lib/returnsTable.ts', 'lib/bonds.ts', 'lib/calendarMerge.ts', 'lib/bondSeries.ts', 'lib/curveParse.ts', 'lib/bondLinks.ts', 'lib/govtBonds.ts', 'lib/constituents.ts', 'lib/holdings.ts', '--outDir', out,
+  'lib/volatility.ts', 'lib/phaseRuns.ts', 'lib/macroDerived.ts', 'lib/eventCalendar.ts', 'lib/eventCalendarData.ts', 'lib/gistMerge.ts', 'lib/windows.ts', 'lib/recapIdentity.ts', 'lib/eventIndicator.ts', 'lib/apifyCalendar.ts', 'lib/returnsTable.ts', 'lib/bonds.ts', 'lib/calendarMerge.ts', 'lib/bondSeries.ts', 'lib/curveParse.ts', 'lib/bondLinks.ts', 'lib/govtBonds.ts', 'lib/constituents.ts', 'lib/holdings.ts', 'lib/correlation.ts', '--outDir', out,
   '--module', 'esnext', '--target', 'es2022', '--moduleResolution', 'bundler', '--skipLibCheck',
 ], { stdio: 'inherit' });
 // tsc emits the module specifiers exactly as written, and TypeScript writes them without
@@ -2122,6 +2122,54 @@ ok('a series entirely before the boundary keeps only its last point',
   ok('a missing or malformed response yields empty lists, not a throw',
      H.parseTopHoldings(null).holdings.length === 0 && H.parseTopHoldings({}).sectors.length === 0 &&
      H.parseTopHoldings({ topHoldings: { holdings: 'x' } }).holdings.length === 0);
+}
+
+// ── Correlation: on changes by default, not on levels ────────────────────────
+//
+// The case reported: two series that both trend look strongly correlated on levels
+// whether or not they move together. Built here from two INDEPENDENT step patterns
+// riding the same upward drift — related by nothing but the trend.
+{
+  const K = await import(join(out, 'correlation.js'));
+  const day = i => new Date(Date.UTC(2026, 0, 5) + i * 864e5).toISOString().slice(0, 10);
+  // Weekdays only, so the weekend rule does not interfere with this test.
+  const dates = [];
+  for (let i = 0; dates.length < 120; i++) { const d = new Date(day(i) + 'T12:00:00Z').getUTCDay(); if (d && d !== 6) dates.push(day(i)); }
+  // Two noise patterns that are uncorrelated by construction (period 2 against period 3).
+  const a = dates.map((date, i) => ({ date, close: 100 + i + (i % 2 ? 1.5 : -1.5) }));
+  const b = dates.map((date, i) => ({ date, close: 200 + 2 * i + (i % 3 === 0 ? 3 : -1.5) }));
+  const lv = K.correlationMatrix([{ symbol: 'A', data: a }, { symbol: 'B', data: b }], { basis: 'levels' });
+  const ch = K.correlationMatrix([{ symbol: 'A', data: a }, { symbol: 'B', data: b }], { basis: 'changes' });
+  ok('two unrelated trending series look strongly correlated on levels', lv.matrix[0][1] > 0.9, lv.matrix[0][1]);
+  ok('…and do not on changes', Math.abs(ch.matrix[0][1]) < 0.3, ch.matrix[0][1]);
+  ok('changes is the default basis', K.correlationMatrix([{ symbol: 'A', data: a }, { symbol: 'B', data: b }]).basis === 'changes');
+  ok('…and the rows shown are the changes actually correlated',
+     ch.usedData.length === ch.sampleCount && ch.usedData.length === lv.alignedData.length - 1);
+
+  // Two series that genuinely move together on changes stay correlated.
+  const c = dates.map((date, i) => ({ date, close: a[i].close * 2 + 10 }));
+  ok('a series that moves with another is near 1 on changes too',
+     K.correlationMatrix([{ symbol: 'A', data: a }, { symbol: 'C', data: c }]).matrix[0][1] > 0.99);
+
+  // Rates: differenced in points, not percent.
+  const rows = [{ period: '2026-01-05', values: [100, 4.00] }, { period: '2026-01-06', values: [110, 4.25] }];
+  const r = K.toChangeRows(rows, [false, true], true);
+  ok('a price change is a percent', Math.abs(r[0].values[0] - 10) < 1e-9);
+  ok('…a rate change is in points', Math.abs(r[0].values[1] - 0.25) < 1e-9);
+  // Weekends: filled-in Saturday and Sunday rows are manufactured zero moves.
+  const wk = [
+    { period: '2026-01-09', values: [100] }, { period: '2026-01-10', values: [100] },   // Fri, Sat
+    { period: '2026-01-11', values: [100] }, { period: '2026-01-12', values: [101] },   // Sun, Mon
+  ];
+  ok('weekend rows are dropped on a daily step, so Monday is measured from Friday',
+     K.toChangeRows(wk, [false], true).length === 1 && Math.abs(K.toChangeRows(wk, [false], true)[0].values[0] - 1) < 1e-9);
+  ok('…and kept when the step is not daily', K.toChangeRows(wk, [false], false).length === 3);
+  ok('a series at or below zero is differenced, never divided by',
+     K.toChangeRows([{ period: 'a', values: [0] }, { period: 'b', values: [1] }], [true], false)[0].values[0] === 1 &&
+     K.toChangeRows([{ period: 'a', values: [0] }, { period: 'b', values: [1] }], [false], false).length === 0);
+  ok('a zero or negative level forces points automatically',
+     K.correlationMatrix([{ symbol: 'S', data: dates.map((date, i) => ({ date, close: i % 2 ? -0.5 : 0.5 })) },
+                          { symbol: 'A', data: a }]).diffCols[0] === true);
 }
 
 rmSync(out, { recursive: true, force: true });

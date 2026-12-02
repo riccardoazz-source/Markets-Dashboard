@@ -1,13 +1,15 @@
 'use client';
 
 import { useState, useEffect, useCallback, useMemo, useRef, Component, ReactNode } from 'react';
-import { ALL_COMPARABLE_ASSETS, RECESSION_SERIES, BTC_HALVING_DATES, FOMC_MEETING_DATES, FED_CHAIR_CHANGES, MARKET_EVENTS, EVENT_INDICATOR_CATEGORY, COMPARE_ASSET_CLASSES, type CompareClass } from '@/lib/config';
+import { ALL_COMPARABLE_ASSETS, MACRO_INDICATORS, RECESSION_SERIES, BTC_HALVING_DATES, FOMC_MEETING_DATES, FED_CHAIR_CHANGES, MARKET_EVENTS, EVENT_INDICATOR_CATEGORY, COMPARE_ASSET_CLASSES, type CompareClass } from '@/lib/config';
 import { useGistData } from '@/lib/gist';
+import { isBondSymbol, parseBondSymbol } from '@/lib/bondSeries';
+import { isGovtSymbol } from '@/lib/govtBonds';
 import { CompareAsset, HistoricalPoint, Timeframe } from '@/lib/types';
 import {
   pctChangeFromStart, calculateCAGR, formatPercent, colorForPercent,
   CHART_COLORS, getTimeframeStart, buildTotalReturnSeries, computeAssetIRR,
-  correlationMatrix, extendToToday, CorrAlignedRow, pearson,
+  correlationMatrix, extendToToday, CorrAlignedRow, pearson, type CorrBasis,
 } from '@/lib/utils';
 import { TimeframeSelector } from '@/components/ui/TimeframeSelector';
 import { CompareChart } from '@/components/charts/CompareChart';
@@ -168,6 +170,8 @@ function buildSpreadAssets(
 export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
   const { data: gistData } = useGistData();
   const [timeframe, setTimeframe] = useState<Timeframe>('1Y');
+  // Changes by default: correlating LEVELS makes any two trending series look related.
+  const [corrBasis, setCorrBasis] = useState<CorrBasis>('changes');
   const [customRange, setCustomRange] = useState<{ from: string; to: string } | null>(null);
   const [activeAssetClass, setActiveAssetClass] = useState<string | null>(null);
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>(() => {
@@ -771,7 +775,14 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
         }
       }
 
-      const base = correlationMatrix(series);
+      // Series measured in percent — rates and yields — are differenced in points, not
+      // as a percent change of a percentage.
+      const diffSymbols = new Set<string>([
+        ...MACRO_INDICATORS.filter(m => m.unit === '%').map(m => m.id),
+        ...series.map(x => x.symbol).filter(sym =>
+          isGovtSymbol(sym) || (isBondSymbol(sym) && parseBondSymbol(sym)?.kind === 'bucket')),
+      ]);
+      const base = correlationMatrix(series, { basis: corrBasis, diffSymbols });
 
       // ── Dummy / event indicators: correlate against RETURNS, not levels ──────
       // Spearman on price LEVELS is ~0 for sparse dummies — events at every price
@@ -807,10 +818,11 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
       console.error('[CompareSection] correlationMatrix error:', e);
       return {
         labels: [], matrix: [] as (number | null)[][], sampleCount: 0,
-        alignedData: [] as CorrAlignedRow[],
+        alignedData: [] as CorrAlignedRow[], usedData: [] as CorrAlignedRow[],
+        basis: corrBasis, cadence: 'D' as const, diffCols: [] as boolean[],
       };
     }
-  }, [allAssets]);
+  }, [allAssets, corrBasis]);
 
   return (
     <div className="space-y-4" data-print-root>
@@ -1131,7 +1143,11 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
               labels={correl.labels}
               matrix={correl.matrix}
               sampleCount={correl.sampleCount}
-              alignedData={correl.alignedData}
+              alignedData={correl.usedData}
+              basis={correl.basis}
+              onBasis={setCorrBasis}
+              cadence={correl.cadence}
+              diffCols={correl.diffCols}
               names={Object.fromEntries(allAssets.map(a => [a.symbol, a.name]))}
               hasIndicators={correl.labels.some(l => INDICATOR_CORR_IDS.has(l))}
             />
@@ -1291,7 +1307,7 @@ function corrStrength(v: number): { label: string; bg: string; text: string } {
 }
 
 function CorrelationMatrix({
-  labels, matrix, sampleCount, alignedData, names, hasIndicators,
+  labels, matrix, sampleCount, alignedData, names, hasIndicators, basis, onBasis, cadence, diffCols,
 }: {
   labels: string[];
   matrix: (number | null)[][];
@@ -1299,7 +1315,12 @@ function CorrelationMatrix({
   alignedData: CorrAlignedRow[];
   names: Record<string, string>;
   hasIndicators?: boolean;
+  basis: CorrBasis;
+  onBasis: (b: CorrBasis) => void;
+  cadence: 'D' | 'W' | 'M';
+  diffCols: boolean[];
 }) {
+  const step = cadence === 'M' ? 'monthly' : cadence === 'W' ? 'weekly' : 'daily';
   const [showData, setShowData] = useState(false);
 
   // Show most recent first
@@ -1309,9 +1330,27 @@ function CorrelationMatrix({
     <div className="rounded-xl border border-border bg-bg-card p-4 space-y-3">
       <div className="flex items-start justify-between flex-wrap gap-3">
         <div>
-          <h3 className="text-sm font-semibold text-gray-100">Correlation matrix</h3>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-semibold text-gray-100">Correlation matrix</h3>
+            <div className="flex rounded-md border border-border overflow-hidden text-[10px] font-semibold">
+              {(['changes', 'levels'] as CorrBasis[]).map(b => (
+                <button key={b} onClick={() => onBasis(b)}
+                  className={clsx('px-2 py-0.5 transition-colors',
+                    basis === b ? 'bg-accent/25 text-white' : 'text-gray-500 hover:text-gray-300')}>
+                  {b === 'changes' ? 'On changes' : 'On levels'}
+                </button>
+              ))}
+            </div>
+          </div>
           <p className="text-[10px] text-gray-500 mt-0.5">
-            {sampleCount} periods · green = positive, red = negative
+            {basis === 'changes'
+              ? `${sampleCount} ${step} changes · Pearson · green = move together, red = move opposite`
+              : `${sampleCount} periods · Spearman on levels · green = positive, red = negative`}
+          </p>
+          <p className="text-[10px] text-gray-600 mt-1 max-w-xl leading-snug">
+            {basis === 'changes'
+              ? <>Correlates each period&rsquo;s move: percent change for prices, change in points for rates and yields{diffCols.some(Boolean) ? <> ({labels.filter((_, i) => diffCols[i]).map(l => names[l] ?? l).join(', ')})</> : null}{cadence === 'D' ? '; weekends dropped, since filled-in weekend values would add zero moves' : ''}. A rate that changes only at meetings will show little daily correlation — try a longer timeframe for a weekly or monthly step.</>
+              : <>Levels: two series that both trend over the window look correlated whether or not they move together. Use this only when the level relationship itself is the point.</>}
           </p>
           {hasIndicators && (
             <p className="text-[10px] text-gray-500 mt-1 max-w-xl leading-snug">
@@ -1426,8 +1465,11 @@ function CorrelationMatrix({
                     <tr key={ri} className={ri % 2 === 0 ? 'bg-bg-input/40' : ''}>
                       <td className="px-3 py-1 text-gray-400 font-mono whitespace-nowrap">{row.period}</td>
                       {row.values.map((v, vi) => (
-                        <td key={vi} className="px-3 py-1 text-right font-mono tabular-nums text-gray-200">
-                          {v.toFixed(4)}
+                        <td key={vi} className={clsx('px-3 py-1 text-right font-mono tabular-nums',
+                          basis === 'changes' ? (v > 0 ? 'text-up-text' : v < 0 ? 'text-down-text' : 'text-gray-500') : 'text-gray-200')}>
+                          {basis === 'changes'
+                            ? `${v > 0 ? '+' : ''}${v.toFixed(diffCols[vi] ? 3 : 2)}${diffCols[vi] ? ' pt' : '%'}`
+                            : v.toFixed(4)}
                         </td>
                       ))}
                     </tr>
