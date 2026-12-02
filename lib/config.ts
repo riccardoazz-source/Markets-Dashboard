@@ -283,6 +283,19 @@ export const MACRO_INDICATORS: MacroIndicator[] = [
   { id: 'DGS2',     name: 'US 2Y Yield',           category: 'Rates',       unit: '%',
     source: { type: 'treasury',label: 'US Treasury',
               url: 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates' } },
+  // 10Y REAL yield — the TIPS yield, i.e. what a 10-year Treasury pays after expected
+  // inflation. The series gold and long-duration growth stocks are usually read against:
+  // both tend to fall when it rises. FRED first, DBnomics mirror, then the Treasury's own
+  // daily real yield curve.
+  { id: 'DFII10',   name: 'US 10Y Real Yield (TIPS)', category: 'Rates',     unit: '%',
+    source: { type: 'fred',    label: 'FRED / US Treasury',
+              url: 'https://fred.stlouisfed.org/series/DFII10' } },
+  // 10Y breakeven inflation — nominal 10Y minus the real 10Y: the inflation rate the bond
+  // market is pricing for the next ten years. Computed from the Treasury's two curves when
+  // FRED and DBnomics are both unreachable.
+  { id: 'T10YIE',   name: 'US 10Y Breakeven Inflation', category: 'Rates',   unit: '%',
+    source: { type: 'fred',    label: 'FRED / US Treasury',
+              url: 'https://fred.stlouisfed.org/series/T10YIE' } },
   // 10Y-2Y spread — goes negative during yield-curve inversions (recession leading indicator)
   { id: 'T10Y2Y',   name: '10Y–2Y Spread',          category: 'Rates',       unit: '%',
     source: { type: 'fred',    label: 'FRED',

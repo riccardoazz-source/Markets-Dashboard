@@ -1962,7 +1962,11 @@ async function fetchMacroSeries(
   const [fred, dbnomics, treasury, yahoo, ecb, bls] = await Promise.all([
     fetchFRED(fredId, fromDate, 8_000),
     fetchDBnomicsFRED(fredId, fromDate, 8_000),
-    TREASURY_COL[fredId] ? fetchUSTreasury(fredId, fromDate, 6_000) : Promise.resolve<Pts>([]),
+    TREASURY_COL[fredId] ? fetchUSTreasury(fredId, fromDate, 6_000)
+      // The REAL curve, for DFII10: same Treasury file family as the nominal one, so the
+      // real yield has an official no-key source behind FRED and DBnomics too.
+      : TREASURY_REAL_COL[fredId] ? fetchUSTreasuryReal(fredId, fromDate, 6_000)
+      : Promise.resolve<Pts>([]),
     yahooSym             ? fetchYahooYield(yahooSym, fromDate)      : Promise.resolve<Pts>([]),
     fredId === 'ECBDFR'  ? fetchECBRate(fromDate, 8_000)            : Promise.resolve<Pts>([]),
     blsSym               ? fetchBLS(blsSym, fromDate, 8_000)        : Promise.resolve<Pts>([]),
