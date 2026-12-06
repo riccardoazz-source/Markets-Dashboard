@@ -302,14 +302,46 @@ const mergeCloud = (other: GistData, winner: GistData): GistData =>
 // Shared fetch+merge. `preferCacheOnConflict` keeps any write made during an
 // initial in-flight load (true), or lets the freshly-fetched remote win on an
 // explicit refresh so cross-device changes propagate (false).
+// The server's updated_at for the copy this device last merged. Sent back as `since`, so
+// an unchanged server answers in a few bytes instead of the whole object.
+const REMOTE_AT_KEY = 'markets-gist-remote-at';
+function loadRemoteAt(): string | null {
+  if (typeof window === 'undefined') return null;
+  try { return localStorage.getItem(REMOTE_AT_KEY); } catch { return null; }
+}
+function saveRemoteAt(v: string | null) {
+  if (typeof window === 'undefined') return;
+  try { if (v) localStorage.setItem(REMOTE_AT_KEY, v); else localStorage.removeItem(REMOTE_AT_KEY); } catch {}
+}
+let _lastFetchAt = 0;
+
 async function fetchAndMerge(preferCacheOnConflict: boolean): Promise<GistData> {
+  _lastFetchAt = Date.now();
   try {
-    const resp = await fetch('/api/gist').then(r => r.json()) as GistResponse | GistData;
+    // `since` only when this device actually holds a merged copy to compare against.
+    // Parsed once: this object is now ~600 KB, and reading it twice to decide whether to
+    // skip reading it is exactly the cost this path exists to avoid.
+    // A local variable, not _cache: assigning _cache here would route the first load
+    // through the "a write landed during load" branch below, and the local copy would then
+    // win conflicts that the server is supposed to win.
+    const held = _cache ?? loadLocal();
+    const since = Object.keys(held).length ? loadRemoteAt() : null;
+    const raw = await fetch(since ? `/api/gist?since=${encodeURIComponent(since)}` : '/api/gist').then(r => r.json());
+    if (raw && typeof raw === 'object' && (raw as { unchanged?: boolean }).unchanged) {
+      // Nothing new on the server: no merge, no localStorage write, no re-render of every
+      // component that reads this. Anything this device still owes goes out as usual.
+      if (!_cache) _cache = held;
+      setSyncStatus('synced');
+      void flushPending();
+      return _cache;
+    }
+    const resp = raw as GistResponse | GistData;
+    const remoteAt = (raw as { updatedAt?: string | null })?.updatedAt ?? null;
     // New API shape is { cloud, data }; fall back to legacy flat GistData.
     const wrapped = !!resp && typeof resp === 'object' && 'data' in resp;
     const remote: GistData = wrapped ? ((resp as GistResponse).data ?? {}) : (resp as GistData);
     const cloud = wrapped ? !!(resp as GistResponse).cloud : Object.keys(remote).length > 0;
-    const local = loadLocal();
+    const local = _cache ? loadLocal() : held;
     const remoteHasData = Object.keys(remote).length > 0;
 
     // Server is authoritative: remote wins over on-disk local on conflicts, but
@@ -325,6 +357,7 @@ async function fetchAndMerge(preferCacheOnConflict: boolean): Promise<GistData> 
       _cache = mergeCloud(_cache, baseline); // explicit refresh → remote wins
     }
     saveLocal(_cache);
+    saveRemoteAt(remoteAt);
     notify(_cache);
 
     // Send up whatever this device holds that the server has never seen.
@@ -396,6 +429,10 @@ export async function loadGistData(): Promise<GistData> {
 // changes made on another device are pulled in. Remote wins on conflicts.
 export async function refreshGistData(): Promise<GistData> {
   if (_fetchPromise) return _fetchPromise;
+  // At most once a minute. Every component that reads this registers its own focus and
+  // visibility listeners, so one return to the tab fired a refresh per component; and a
+  // phone switching apps fires visibility changes constantly.
+  if (_cache && Date.now() - _lastFetchAt < 60_000) return _cache;
   _fetchPromise = fetchAndMerge(false).finally(() => { _fetchPromise = null; });
   return _fetchPromise;
 }

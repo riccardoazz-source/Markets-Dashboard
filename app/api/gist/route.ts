@@ -157,8 +157,18 @@ export async function GET(req: NextRequest) {
     }, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  const data = await readGist();
-  return NextResponse.json({ cloud, data });
+  // ?since=<updated_at> — "has anything changed since the copy I hold?" The stored object
+  // grew from a few KB to ~600 KB once sync started working, and every device re-downloaded
+  // all of it on every app open and every return to the tab, then re-parsed, re-saved and
+  // re-rendered everything that reads it — even when nothing had changed. The server still
+  // reads the gist (datacenter to GitHub is cheap); the PHONE gets a few bytes when the copy
+  // it holds is current.
+  const r = await readGistRaw();
+  const since = req.nextUrl.searchParams.get('since');
+  if (since && r.updatedAt && since === r.updatedAt && !r.error) {
+    return NextResponse.json({ cloud, unchanged: true, updatedAt: r.updatedAt });
+  }
+  return NextResponse.json({ cloud, data: r.data, updatedAt: r.updatedAt });
 }
 
 export async function POST(req: NextRequest) {
