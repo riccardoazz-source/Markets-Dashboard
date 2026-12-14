@@ -8,7 +8,7 @@ import { isGovtSymbol } from '@/lib/govtBonds';
 import { CompareAsset, HistoricalPoint, Timeframe } from '@/lib/types';
 import {
   pctChangeFromStart, calculateCAGR, formatPercent, colorForPercent,
-  CHART_COLORS, getTimeframeStart, buildTotalReturnSeries, computeAssetIRR,
+  CHART_COLORS, getTimeframeStart, buildTotalReturnSeries, computeAssetIRR, irrBreakdown,
   correlationMatrix, extendToToday, CorrAlignedRow, pearson, type CorrBasis, type CorrStep,
 } from '@/lib/utils';
 import { TimeframeSelector } from '@/components/ui/TimeframeSelector';
@@ -623,6 +623,7 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
           totalReturn: cagrPrice?.return,
           cagrWithDiv: cagrTR?.cagr,
           irr: irrTrim != null ? irrTrim * 100 : undefined,
+          irrParts: divsFiltered.length > 0 ? irrBreakdown(rawFiltered, divsFiltered) : null,
           divsOutsideWindow: (a.dividends?.length ?? 0) > 0 && divsFiltered.length === 0,
         };
       });
@@ -1119,8 +1120,28 @@ export function CompareSection({ jumpTo }: { jumpTo?: string | null }) {
                         asset actually paid a dividend inside the displayed window. */}
                     {a.irr != null && (
                       <div className="mt-1">
-                        <p className="text-[10px] text-gray-500">IRR (w/ div.)</p>
+                        <p className="text-[10px] text-gray-500">IRR (w/ div. as cash)</p>
                         <p className={clsx('text-sm font-semibold', colorForPercent(a.irr))}>{formatPercent(a.irr)}</p>
+                        {/* What the IRR is made of. An IRR that takes dividends as cash can be
+                            far above the reinvested line when a fund paid out its price within
+                            months; these numbers show whether that is what happened, or
+                            whether the inputs are off. */}
+                        {a.irrParts && (
+                          <div className="mt-1 space-y-0.5 text-[10px] text-gray-500 leading-snug">
+                            <p>Dividends received: <span className="text-gray-300 font-semibold">{a.irrParts.divPctOfEntry.toFixed(0)}%</span> of entry ({a.irrParts.count} payments)</p>
+                            <p>Cash multiple: <span className="text-gray-300 font-semibold">{a.irrParts.cashMultiple.toFixed(2)}×</span> (end price + dividends ÷ entry)</p>
+                            <p>{a.irrParts.paybackDate
+                              ? <>Entry repaid by dividends on <span className="text-gray-300">{a.irrParts.paybackDate}</span></>
+                              : 'Dividends did not repay the entry price'}</p>
+                            {a.irrParts.suspect.length > 0 && (
+                              <p className="text-amber-300/90">
+                                ⚠ {a.irrParts.suspect.length} payment{a.irrParts.suspect.length > 1 ? 's' : ''} above half the price
+                                on the ex-date (e.g. {a.irrParts.suspect[0].date}: {a.irrParts.suspect[0].amount.toFixed(2)} vs price {a.irrParts.suspect[0].price.toFixed(2)}) —
+                                likely dividends and prices on different split bases. Treat this IRR as unreliable.
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                     {/* Pays dividends, but the window on screen contains none — say so,

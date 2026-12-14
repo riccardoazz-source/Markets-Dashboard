@@ -134,6 +134,12 @@ export interface CompareAsset {
   cagrWithDiv?: number;
   /** IRR (annualized) treating dividends as cash distributions */
   irr?: number;
+  /** What the IRR is made of — see irrBreakdown in lib/utils. */
+  irrParts?: {
+    entry: number; exit: number; divSum: number; count: number;
+    divPctOfEntry: number; cashMultiple: number; paybackDate: string | null;
+    suspect: { date: string; amount: number; price: number }[];
+  } | null;
   dividends?: { date: string; amount: number }[];
   /**
    * The asset pays dividends, but none fall inside the window on screen (typically

@@ -386,6 +386,54 @@ export function computeAssetIRR(
   return computeIRR(flows);
 }
 
+/**
+ * What an IRR is made of, so a startling one can be checked rather than taken on trust.
+ *
+ * An IRR with dividends taken as CASH answers a different question from the total-return
+ * line, which REINVESTS them. For a fund that paid out the equivalent of its price within
+ * months, the cash investor was repaid early and the IRR is very high even while the price
+ * collapsed and the reinvested line went nowhere. Both are right; this shows which numbers
+ * produce the first, so it can be told apart from bad data.
+ *
+ * `suspect` flags the bad-data case: a single distribution above half the price on its
+ * ex-date is almost never real, and almost always dividends and prices on different
+ * split bases — a reverse split adjusts one series and not the other.
+ */
+export function irrBreakdown(prices: HistoricalPoint[], dividends: DividendEvent[]): {
+  entry: number; exit: number; divSum: number; count: number;
+  /** Dividends received as a share of the entry price, percent. */
+  divPctOfEntry: number;
+  /** (exit + dividends) / entry — the cash multiple of a buy-and-hold that took the cash. */
+  cashMultiple: number;
+  /** First ex-date by which cumulative dividends repaid the entry price, if they did. */
+  paybackDate: string | null;
+  suspect: { date: string; amount: number; price: number }[];
+} | null {
+  if (!prices || prices.length < 2) return null;
+  const entry = prices[0].close, exit = prices[prices.length - 1].close;
+  if (!(entry > 0)) return null;
+  const start = prices[0].date, end = prices[prices.length - 1].date;
+  const inWin = dividends.filter(d => d.date > start && d.date <= end && d.amount > 0)
+    .sort((a, b) => a.date.localeCompare(b.date));
+  let cum = 0, payback: string | null = null;
+  for (const d of inWin) { cum += d.amount; if (!payback && cum >= entry) payback = d.date; }
+  // Price on (or just before) each ex-date, to judge whether an amount is plausible.
+  const priceAt = (date: string) => {
+    let lo = 0, hi = prices.length - 1, best = prices[0].close;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (prices[m].date <= date) { best = prices[m].close; lo = m + 1; } else hi = m - 1; }
+    return best;
+  };
+  const suspect = inWin.map(d => ({ date: d.date, amount: d.amount, price: priceAt(d.date) }))
+    .filter(x => x.price > 0 && x.amount > x.price * 0.5);
+  return {
+    entry, exit, divSum: cum, count: inWin.length,
+    divPctOfEntry: (cum / entry) * 100,
+    cashMultiple: (exit + cum) / entry,
+    paybackDate: payback,
+    suspect,
+  };
+}
+
 // Correlation lives in lib/correlation so the check harness can compile it on its own
 // (this file imports date-fns, which the harness cannot resolve). Re-exported here so
 // every existing import keeps working.
