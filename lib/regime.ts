@@ -37,7 +37,8 @@ export function addMonths(month: string, n: number): string {
 
 export type State = 'up' | 'down' | 'flat';
 
-export type DriverId = 'fed' | 'ecb' | 'us10y' | 'dxy' | 'cpi' | 'spx';
+export type DriverId = 'fed' | 'ecb' | 'us10y' | 'dxy' | 'cpi' | 'spx' | 'gap'
+  | 'usdVal' | 'eqVal' | 'erp' | 'realY';
 
 export interface DriverDef {
   id: DriverId;
@@ -65,7 +66,108 @@ export const DRIVERS: DriverDef[] = [
   // is either above its trend or below it.
   { id: 'spx',   label: 'US equity trend',   kind: 'trend', lookback: 10, threshold: 0,
     words: { up: 'Bull', down: 'Bear', flat: '—' } },
+  // US 10Y minus German 10Y. What carries a strong dollar: when the gap widens, holding
+  // dollars pays more; when it narrows, the case for the dollar is weakening.
+  { id: 'gap',   label: 'US–DE rate gap',    kind: 'diff',  lookback: 6,  threshold: 0.25,
+    words: { up: 'Widening', down: 'Narrowing', flat: 'Stable' } },
 ];
+
+// ── Valuation ─────────────────────────────────────────────────────────────────
+//
+// Trend says where a series is going; valuation says how stretched it already is. A dollar
+// strengthening from cheap and one strengthening from a 30-year high are different bets.
+//
+// Each gauge is classified by its PERCENTILE AGAINST ITS OWN HISTORY UP TO THAT MONTH —
+// an expanding window, so a month is never judged "expensive" using levels that came later.
+// Ten years of history are required before a month is classified at all.
+//
+// Valuation is a poor short-term timer: an expensive asset can stay expensive for years.
+// Its effect shows over years, not months — which is why the panel offers a 36-month
+// horizon and says so when a valuation condition is in use.
+export interface ValuationDef {
+  id: DriverId;
+  label: string;
+  /** What a HIGH reading means for the asset it measures. */
+  high: 'expensive' | 'cheap';
+  /** The asset the gauge is about, for the panel. */
+  about: string;
+  words: Record<State, string>;
+}
+
+export const VALUATIONS: ValuationDef[] = [
+  { id: 'usdVal', label: 'Dollar valuation (REER)', high: 'expensive', about: 'the dollar',
+    words: { up: 'Expensive', down: 'Cheap', flat: 'Fair' } },
+  { id: 'eqVal',  label: 'US equities (CAPE)',      high: 'expensive', about: 'US equities',
+    words: { up: 'Expensive', down: 'Cheap', flat: 'Fair' } },
+  // Earnings yield (1/CAPE) minus the 10Y real yield: what stocks pay over inflation-
+  // protected bonds. A HIGH premium means equities are cheap relative to bonds.
+  { id: 'erp',    label: 'Equity risk premium',     high: 'cheap',     about: 'equities vs bonds',
+    words: { up: 'Stocks cheap', down: 'Stocks dear', flat: 'Fair' } },
+  // A HIGH real yield means bonds pay well over inflation: bonds are cheap.
+  { id: 'realY',  label: 'US 10Y real yield',       high: 'cheap',     about: 'bonds',
+    words: { up: 'Bonds cheap', down: 'Bonds dear', flat: 'Fair' } },
+];
+
+export const MIN_HISTORY = 120;
+
+/**
+ * Expanding-window percentile of each month's value among all values up to and including
+ * it, 0–100. Undefined until MIN_HISTORY months exist.
+ */
+export function expandingPercentile(series: MonthPoint[], minHistory = MIN_HISTORY): Map<string, number> {
+  const out = new Map<string, number>();
+  const seen: number[] = [];
+  for (const p of series) {
+    seen.push(p.v);
+    if (seen.length < minHistory) continue;
+    const below = seen.filter(x => x < p.v).length;
+    const equal = seen.filter(x => x === p.v).length;
+    out.set(p.month, ((below + 0.5 * equal) / seen.length) * 100);
+  }
+  return out;
+}
+
+/** High third = 'up', low third = 'down', middle = 'flat'. */
+export function valuationStates(pct: Map<string, number>): Map<string, State> {
+  const out = new Map<string, State>();
+  pct.forEach((v, m) => out.set(m, v >= 67 ? 'up' : v <= 33 ? 'down' : 'flat'));
+  return out;
+}
+
+/** Month-aligned difference a − b, for derived series such as the rate gap. */
+export function subtractSeries(a: MonthPoint[], b: MonthPoint[]): MonthPoint[] {
+  const bm = new Map(b.map(p => [p.month, p.v]));
+  return a.flatMap(p => { const v = bm.get(p.month); return v === undefined ? [] : [{ month: p.month, v: p.v - v }]; });
+}
+
+/** Earnings yield from CAPE, in percent, minus the real yield: the equity risk premium. */
+export function equityRiskPremium(cape: MonthPoint[], realYield: MonthPoint[]): MonthPoint[] {
+  const ry = new Map(realYield.map(p => [p.month, p.v]));
+  return cape.flatMap(p => {
+    const r = ry.get(p.month);
+    return r === undefined || !(p.v > 0) ? [] : [{ month: p.month, v: 100 / p.v - r }];
+  });
+}
+
+/**
+ * Is a strong dollar backed by rates? The one-line answer to "is the dollar's level
+ * justified": valuation from the REER percentile, support from the US–DE gap — its level
+ * against its own history and whether it is widening or narrowing.
+ */
+export function dollarVerdict(reerPct: number | null, gapPct: number | null, gapTrend: State | null): string | null {
+  if (reerPct == null || gapPct == null) return null;
+  const val = reerPct >= 67 ? 'expensive' : reerPct <= 33 ? 'cheap' : 'fairly valued';
+  const gapWord = gapPct >= 67 ? 'wide' : gapPct <= 33 ? 'narrow' : 'average';
+  const dir = gapTrend === 'up' ? ' and widening' : gapTrend === 'down' ? ' and narrowing' : '';
+  if (val === 'expensive' && gapPct >= 67 && gapTrend !== 'down')
+    return `The dollar is expensive (REER at the ${Math.round(reerPct)}th percentile), but the US–DE rate gap is ${gapWord}${dir}: the level is supported by rates.`;
+  if (val === 'expensive')
+    return `The dollar is expensive (REER at the ${Math.round(reerPct)}th percentile) and the US–DE rate gap is ${gapWord}${dir}: the level is not well supported by rates — historically a weaker footing for a euro investor holding US assets.`;
+  if (val === 'cheap')
+    return `The dollar is cheap (REER at the ${Math.round(reerPct)}th percentile); the US–DE rate gap is ${gapWord}${dir}.`;
+  return `The dollar is fairly valued (REER at the ${Math.round(reerPct)}th percentile); the US–DE rate gap is ${gapWord}${dir}.`;
+}
+
 
 /** The state of one driver at every month it can be computed for. */
 export function driverStates(series: MonthPoint[], def: DriverDef): Map<string, State> {

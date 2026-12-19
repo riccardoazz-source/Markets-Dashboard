@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef, useMemo } from 'react';
+import { MarketRegimePanel } from '@/components/ui/MarketRegimePanel';
 import clsx from 'clsx';
 import { Star } from 'lucide-react';
 import { INDEXES, COMMODITIES, CRYPTO_IDS, SECTORS, CRYPTO_YAHOO_SYMBOLS } from '@/lib/config';
@@ -1054,6 +1055,11 @@ export function RotationSection({ onNavigate, onCompare }: { onNavigate?: (secti
           onAssetClick={a => setQuickView({ symbol: a.symbol, name: a.name, group: a.group })}
         />
       </div>
+
+      {/* Market regime: the macro backdrop now, and what each asset class did next in
+          past months that looked the same. Under the quadrant because it answers the
+          question the quadrant raises — where to rotate — from the top down. */}
+      <MarketRegimePanel />
 
       {/* Backtest — time machine. Includes the active stock lists so the model
           is tested on exactly the universe shown above. */}

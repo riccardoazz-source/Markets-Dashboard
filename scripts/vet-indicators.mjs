@@ -23,7 +23,7 @@ import { join } from 'node:path';
 const out = mkdtempSync(join(tmpdir(), 'vet-'));
 execFileSync('npx', [
   'tsc', 'lib/indicators.ts', 'lib/rotationPhase.ts', 'lib/tradingview.ts', 'lib/config.ts',
-  'lib/volatility.ts', 'lib/phaseRuns.ts', 'lib/macroDerived.ts', 'lib/eventCalendar.ts', 'lib/eventCalendarData.ts', 'lib/gistMerge.ts', 'lib/windows.ts', 'lib/recapIdentity.ts', 'lib/eventIndicator.ts', 'lib/apifyCalendar.ts', 'lib/returnsTable.ts', 'lib/bonds.ts', 'lib/calendarMerge.ts', 'lib/bondSeries.ts', 'lib/curveParse.ts', 'lib/bondLinks.ts', 'lib/govtBonds.ts', 'lib/constituents.ts', 'lib/holdings.ts', 'lib/correlation.ts', '--outDir', out,
+  'lib/volatility.ts', 'lib/phaseRuns.ts', 'lib/macroDerived.ts', 'lib/eventCalendar.ts', 'lib/eventCalendarData.ts', 'lib/gistMerge.ts', 'lib/windows.ts', 'lib/recapIdentity.ts', 'lib/eventIndicator.ts', 'lib/apifyCalendar.ts', 'lib/returnsTable.ts', 'lib/bonds.ts', 'lib/calendarMerge.ts', 'lib/bondSeries.ts', 'lib/curveParse.ts', 'lib/bondLinks.ts', 'lib/govtBonds.ts', 'lib/constituents.ts', 'lib/holdings.ts', 'lib/correlation.ts', 'lib/regime.ts', '--outDir', out,
   '--module', 'esnext', '--target', 'es2022', '--moduleResolution', 'bundler', '--skipLibCheck',
 ], { stdio: 'inherit' });
 // tsc emits the module specifiers exactly as written, and TypeScript writes them without
@@ -2189,6 +2189,92 @@ ok('a series entirely before the boundary keeps only its last point',
   ok('a zero or negative level forces points automatically',
      K.correlationMatrix([{ symbol: 'S', data: dates.map((date, i) => ({ date, close: i % 2 ? -0.5 : 0.5 })) },
                           { symbol: 'A', data: a }]).diffCols[0] === true);
+}
+
+// ── Market regime ─────────────────────────────────────────────────────────────
+//
+// The failure that would be invisible and ruinous here is look-ahead: a month classified,
+// or judged expensive, using data that came after it. So that is pinned first, by
+// changing the FUTURE and checking the past did not move.
+{
+  const G = await import(join(out, 'regime.js'));
+  const mk = (vals, start = '2000-01') => vals.map((v, i) => ({ month: G.addMonths(start, i), v }));
+
+  ok('monthly bucketing keeps the last value of each month',
+     eq(G.toMonthly([{ date: '2026-01-05', close: 1 }, { date: '2026-01-30', close: 2 }, { date: '2026-02-02', close: 3 }]),
+        [{ month: '2026-01', v: 2 }, { month: '2026-02', v: 3 }]));
+  ok('addMonths crosses year ends', G.addMonths('2025-11', 3) === '2026-02' && G.addMonths('2026-01', -1) === '2025-12');
+
+  const fed = G.DRIVERS.find(d => d.id === 'fed');
+  const rate = mk([1, 1, 1, 1, 1, 1, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5]);
+  const st = G.driverStates(rate, fed);
+  ok('a rate 0.5 higher than six months ago is "up"', st.get('2000-07') === 'up');
+  ok('…unchanged over six months is "flat"', st.get('2000-13') === undefined && st.get(G.addMonths('2000-01', 12)) === 'flat');
+  ok('…and nothing is classified before six months of history', !st.has('2000-06'));
+  // Look-ahead: rewriting a LATER value must not change an earlier state.
+  const st2 = G.driverStates([...rate.slice(0, 10), { month: rate[10].month, v: -50 }, ...rate.slice(11)], fed);
+  ok('a driver state never uses data from after its month', st.get('2000-07') === st2.get('2000-07') && st.get('2000-10') === st2.get('2000-10'));
+
+  const spx = G.DRIVERS.find(d => d.id === 'spx');
+  const eq10 = mk([...Array(10).fill(100), 120]);
+  const ts = G.driverStates(eq10, spx);
+  ok('equity trend: above its 10-month average is bull', ts.get(G.addMonths('2000-01', 10)) === 'up');
+  ok('…and needs ten months first', !ts.has(G.addMonths('2000-01', 8)));
+
+  const dxy = G.DRIVERS.find(d => d.id === 'dxy');
+  ok('the dollar driver uses percent change with a 2% band',
+     G.driverStates(mk([100, 100, 100, 100, 100, 100, 101.5]), dxy).get('2000-07') === 'flat' &&
+     G.driverStates(mk([100, 100, 100, 100, 100, 100, 103]), dxy).get('2000-07') === 'up');
+
+  // Expanding percentile: point-in-time, and only after enough history.
+  const hist = mk(Array.from({ length: 150 }, (_, i) => i));          // strictly rising
+  const pc = G.expandingPercentile(hist);
+  ok('a valuation percentile waits for ten years of history', !pc.has(hist[118].month) && pc.has(hist[119].month));
+  ok('…a new high reads near the top of its own history', pc.get(hist[149].month) > 99);
+  const pcAlt = G.expandingPercentile([...hist.slice(0, 130), ...hist.slice(130).map(p => ({ ...p, v: -1 }))]);
+  ok('…and later values never move an earlier percentile', pc.get(hist[125].month) === pcAlt.get(hist[125].month));
+  const vs = G.valuationStates(new Map([['a', 90], ['b', 50], ['c', 10]]));
+  ok('valuation thirds: high, middle, low', vs.get('a') === 'up' && vs.get('b') === 'flat' && vs.get('c') === 'down');
+
+  ok('the equity risk premium is earnings yield minus the real yield',
+     Math.abs(G.equityRiskPremium(mk([25]), mk([2]))[0].v - 2) < 1e-9);
+  ok('the rate gap is month-aligned', eq(G.subtractSeries(mk([4, 5]), mk([2], '2000-02')), [{ month: '2000-02', v: 3 }]));
+
+  // Matching and episodes.
+  const states = { a: new Map([['2000-01', 'up'], ['2000-02', 'up'], ['2000-03', 'down'], ['2000-05', 'up']]),
+                   b: new Map([['2000-01', 'up'], ['2000-02', 'down'], ['2000-03', 'up'], ['2000-05', 'up']]) };
+  const cand = ['2000-01', '2000-02', '2000-03', '2000-05'];
+  ok('matching requires every pinned driver', eq(G.matchingMonths(states, { a: 'up', b: 'up' }, cand), ['2000-01', '2000-05']));
+  ok('…and an unpinned driver constrains nothing', eq(G.matchingMonths(states, { a: 'up' }, cand), ['2000-01', '2000-02', '2000-05']));
+  ok('consecutive months form one episode',
+     eq(G.episodes(['2000-01', '2000-02', '2000-05']), [{ from: '2000-01', to: '2000-02', months: 2 }, { from: '2000-05', to: '2000-05', months: 1 }]));
+
+  // Forward returns and the baseline.
+  const px = mk([100, 110, 121, 100, 90]);
+  ok('a forward return runs from the month close to h months later',
+     Math.abs(G.forwardReturn(new Map(px.map(p => [p.month, p.v])), '2000-01', 2) - 21) < 1e-9);
+  ok('…and is null when the end is beyond the data', G.forwardReturn(new Map(px.map(p => [p.month, p.v])), '2000-04', 2) === null);
+  const stats = G.assetStats(px, ['2000-01'], 1);
+  ok('stats over the matching months, with an all-months baseline and the edge between',
+     stats.n === 1 && Math.abs(stats.median - 10) < 1e-9 && stats.hit === 100 && stats.baseMedian !== null &&
+     Math.abs(stats.edge - (stats.median - stats.baseMedian)) < 1e-9);
+
+  // EUR conversion: a flat dollar asset LOSES in euros when the euro strengthens.
+  const inEur = G.toEur(mk([100, 100]), mk([1.0, 1.25]));
+  ok('a dollar asset in euros falls when the euro strengthens', Math.abs(inEur[1].v / inEur[0].v - 0.8) < 1e-9);
+
+  // Correlation on changes, not levels.
+  const up1 = mk(Array.from({ length: 60 }, (_, i) => 100 + i + (i % 2 ? 1 : -1)));
+  const up2 = mk(Array.from({ length: 60 }, (_, i) => 50 + i + (i % 3 ? 0.5 : -1)));
+  ok('driver correlation is on monthly changes: two independent uptrends are not correlated',
+     Math.abs(G.driverCorrelation(up1, up2, 'diff')) < 0.3);
+  ok('…and needs two years of shared months', G.driverCorrelation(mk([1, 2, 3]), mk([1, 2, 3]), 'diff') === null);
+
+  // The dollar verdict.
+  ok('an expensive dollar on a wide, widening gap reads as supported',
+     /supported by rates/.test(G.dollarVerdict(85, 80, 'up')) && !/not well/.test(G.dollarVerdict(85, 80, 'up')));
+  ok('…on a narrowing gap it does not', /not well supported/.test(G.dollarVerdict(85, 80, 'down')));
+  ok('…and with no data there is no verdict', G.dollarVerdict(null, 50, 'up') === null);
 }
 
 rmSync(out, { recursive: true, force: true });

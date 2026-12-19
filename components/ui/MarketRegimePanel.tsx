@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState } from 'react';
 import clsx from 'clsx';
 import { LoadingSpinner } from './LoadingSpinner';
 import {
-  DRIVERS, assetStats, driverCorrelation, driverStates, episodes, matchingMonths, toEur,
+  DRIVERS, VALUATIONS, assetStats, driverCorrelation, driverStates, episodes, matchingMonths, toEur,
+  expandingPercentile, valuationStates, subtractSeries, equityRiskPremium, dollarVerdict,
   type DriverId, type MonthPoint, type State,
 } from '@/lib/regime';
 
@@ -18,6 +19,7 @@ import {
 interface Payload {
   asOf: string;
   drivers: Record<string, MonthPoint[]>;
+  valuation?: Record<string, MonthPoint[]>;
   eurusd: MonthPoint[];
   assets: { symbol: string; name: string; cls: string; ccy: 'USD' | 'EUR'; series: MonthPoint[] }[];
   missing: string[];
@@ -30,8 +32,14 @@ const CYCLE: Pin[] = ['current', 'up', 'down', 'flat', 'any'];
 export function MarketRegimePanel() {
   const [data, setData] = useState<Payload | null>(null);
   const [loading, setLoading] = useState(true);
-  const [pins, setPins] = useState<Record<DriverId, Pin>>(
-    () => Object.fromEntries(DRIVERS.map(d => [d.id, 'current'])) as Record<DriverId, Pin>);
+  // Trend drivers follow today by default. Valuation gauges start IGNORED in the match:
+  // the real yield only exists from 2003 and a percentile needs ten years behind it, so
+  // switching them all on by default would leave almost no matching months. Their
+  // current reading is always shown; a tap brings one into the match.
+  const [pins, setPins] = useState<Record<DriverId, Pin>>(() => ({
+    ...Object.fromEntries(DRIVERS.map(d => [d.id, 'current'])),
+    ...Object.fromEntries(VALUATIONS.map(v => [v.id, 'any'])),
+  }) as Record<DriverId, Pin>);
   const [h, setH] = useState(6);
   const [eur, setEur] = useState(true);
 
@@ -43,19 +51,49 @@ export function MarketRegimePanel() {
     return () => { cancelled = true; };
   }, []);
 
+  // Derived series: the US–DE rate gap, and the valuation gauges.
+  const series = useMemo(() => {
+    const d = data?.drivers ?? {};
+    const v = data?.valuation ?? {};
+    const out: Partial<Record<DriverId, MonthPoint[]>> = { ...d } as Partial<Record<DriverId, MonthPoint[]>>;
+    if (d.us10y && v.de10y) out.gap = subtractSeries(d.us10y, v.de10y);
+    if (v.reer) out.usdVal = v.reer;
+    if (v.cape) out.eqVal = v.cape;
+    if (v.cape && v.realY) out.erp = equityRiskPremium(v.cape, v.realY);
+    if (v.realY) out.realY = v.realY;
+    return out;
+  }, [data]);
+
+  const pctiles = useMemo(() => {
+    const out: Partial<Record<DriverId, Map<string, number>>> = {};
+    for (const g of VALUATIONS) { const s = series[g.id]; if (s && s.length) out[g.id] = expandingPercentile(s); }
+    if (series.gap) out.gap = expandingPercentile(series.gap);
+    return out;
+  }, [series]);
+
   const states = useMemo(() => {
     const out: Partial<Record<DriverId, Map<string, State>>> = {};
     for (const d of DRIVERS) {
-      const s = data?.drivers[d.id];
+      const s = series[d.id];
       if (s && s.length >= 12) out[d.id] = driverStates(s, d);
     }
+    for (const g of VALUATIONS) {
+      const p = pctiles[g.id];
+      if (p && p.size) out[g.id] = valuationStates(p);
+    }
     return out;
-  }, [data]);
+  }, [series, pctiles]);
+
+  const latestPct = (id: DriverId) => {
+    const p = pctiles[id];
+    if (!p || !p.size) return null;
+    return p.get([...p.keys()].sort().at(-1)!) ?? null;
+  };
 
   // Today's state of each driver: its most recent classified month.
   const current = useMemo(() => {
     const out: Partial<Record<DriverId, { state: State; month: string }>> = {};
-    for (const d of DRIVERS) {
+    for (const d of [...DRIVERS, ...VALUATIONS]) {
       const m = states[d.id];
       if (!m || m.size === 0) continue;
       const month = [...m.keys()].sort().at(-1)!;
@@ -66,7 +104,7 @@ export function MarketRegimePanel() {
 
   const wanted = useMemo(() => {
     const w: Partial<Record<DriverId, State>> = {};
-    for (const d of DRIVERS) {
+    for (const d of [...DRIVERS, ...VALUATIONS]) {
       const p = pins[d.id];
       if (p === 'any') continue;
       const s = p === 'current' ? current[d.id]?.state : p;
@@ -96,6 +134,8 @@ export function MarketRegimePanel() {
   }, [data, months, h, eur]);
 
   const cyclePin = (id: DriverId) => setPins(p => ({ ...p, [id]: CYCLE[(CYCLE.indexOf(p[id]) + 1) % CYCLE.length] }));
+  const valuationInUse = VALUATIONS.some(v => wanted[v.id] !== undefined);
+  const verdict = dollarVerdict(latestPct('usdVal'), latestPct('gap'), current.gap?.state ?? null);
   const independent = Math.max(1, Math.round(months.length / h));
   const pct = (v: number | null, d = 1) => v == null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(d)}%`;
   const tone = (v: number | null) => v == null ? 'text-gray-600' : v > 0 ? 'text-up-text' : v < 0 ? 'text-down-text' : 'text-gray-400';
@@ -113,7 +153,7 @@ export function MarketRegimePanel() {
           </p>
         </div>
         <div className="flex gap-1.5 flex-wrap">
-          <Seg options={[[3, '3M'], [6, '6M'], [12, '12M']]} value={h} onChange={setH} label="Next" />
+          <Seg options={[[3, '3M'], [6, '6M'], [12, '12M'], [36, '36M']]} value={h} onChange={setH} label="Next" />
           <Seg options={[[true, 'EUR'], [false, 'Local']]} value={eur} onChange={setEur} label="Returns in" />
         </div>
       </div>
@@ -124,32 +164,33 @@ export function MarketRegimePanel() {
         <p className="text-xs text-gray-500">The regime history could not be loaded.</p>
       ) : (
         <>
-          {/* Drivers */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
-            {DRIVERS.map(d => {
-              const cur = current[d.id];
-              const pin = pins[d.id];
-              const shown: State | null = pin === 'current' ? cur?.state ?? null : pin === 'any' ? null : pin;
-              return (
-                <button key={d.id} onClick={() => cyclePin(d.id)} disabled={!cur}
-                  title="Tap: today → pinned states → ignore"
-                  className={clsx('rounded-lg border px-2.5 py-1.5 text-left transition-colors',
-                    !cur ? 'border-border opacity-40'
-                      : pin === 'any' ? 'border-dashed border-border bg-transparent'
-                      : pin === 'current' ? 'border-border bg-bg-input'
-                      : 'border-amber-500/50 bg-amber-500/5')}>
-                  <p className="text-[9px] uppercase tracking-wider text-gray-500 leading-none">{d.label}</p>
-                  <p className={clsx('text-sm font-bold mt-1 leading-tight',
-                    shown === 'up' ? 'text-up-text' : shown === 'down' ? 'text-down-text' : 'text-gray-300')}>
-                    {!cur ? 'no data' : shown ? d.words[shown] : 'ignored'}
-                  </p>
-                  <p className="text-[9px] text-gray-600 leading-none mt-0.5">
-                    {!cur ? '' : pin === 'current' ? `today · ${cur.month}` : pin === 'any' ? 'not matched on' : 'pinned by you'}
-                  </p>
-                </button>
-              );
-            })}
+          {verdict && (
+            <p className="text-[11px] text-gray-300 leading-snug rounded-lg bg-bg-input px-3 py-2">{verdict}</p>
+          )}
+
+          {/* Trend drivers */}
+          <p className="text-[9px] uppercase tracking-wider text-gray-600">Trend · last 6 months</p>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5">
+            {DRIVERS.map(d => (
+              <DriverChip key={d.id} label={d.label} words={d.words} cur={current[d.id]} pin={pins[d.id]}
+                onTap={() => cyclePin(d.id)} />
+            ))}
           </div>
+
+          {/* Valuation gauges */}
+          <p className="text-[9px] uppercase tracking-wider text-gray-600">Valuation · percentile against its own history</p>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {VALUATIONS.map(v => (
+              <DriverChip key={v.id} label={v.label} words={v.words} cur={current[v.id]} pin={pins[v.id]}
+                pct={latestPct(v.id)} onTap={() => cyclePin(v.id)} />
+            ))}
+          </div>
+          {valuationInUse && h < 36 && (
+            <p className="text-[11px] text-amber-300/80 leading-snug">
+              A valuation condition is in use. Valuation works over years, not months — an expensive
+              market can stay expensive for a long time — so the 36M horizon is the one to read.
+            </p>
+          )}
 
           {/* Sample */}
           <div className="text-[11px] text-gray-400 leading-snug">
@@ -217,6 +258,32 @@ export function MarketRegimePanel() {
         </>
       )}
     </div>
+  );
+}
+
+function DriverChip({ label, words, cur, pin, pct, onTap }: {
+  label: string; words: Record<State, string>;
+  cur: { state: State; month: string } | undefined; pin: Pin; pct?: number | null; onTap: () => void;
+}) {
+  const shown: State | null = pin === 'current' ? cur?.state ?? null : pin === 'any' ? null : pin;
+  const todayWord = cur ? words[cur.state] : null;
+  return (
+    <button onClick={onTap} disabled={!cur} title="Tap: today → pinned states → ignore"
+      className={clsx('rounded-lg border px-2.5 py-1.5 text-left transition-colors',
+        !cur ? 'border-border opacity-40'
+          : pin === 'any' ? 'border-dashed border-border bg-transparent'
+          : pin === 'current' ? 'border-border bg-bg-input'
+          : 'border-amber-500/50 bg-amber-500/5')}>
+      <p className="text-[9px] uppercase tracking-wider text-gray-500 leading-none">{label}</p>
+      <p className={clsx('text-sm font-bold mt-1 leading-tight',
+        shown === 'up' ? 'text-up-text' : shown === 'down' ? 'text-down-text' : 'text-gray-300')}>
+        {!cur ? 'no data' : shown ? words[shown] : todayWord}
+      </p>
+      <p className="text-[9px] text-gray-600 leading-none mt-0.5">
+        {!cur ? '' : pin === 'current' ? `today · ${cur.month}` : pin === 'any' ? 'today · not in the match' : 'pinned by you'}
+        {pct != null ? ` · ${Math.round(pct)}th pct` : ''}
+      </p>
+    </button>
   );
 }
 

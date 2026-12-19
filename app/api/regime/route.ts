@@ -46,6 +46,14 @@ const ASSETS: AssetDef[] = [
 // macro endpoint, which already has FRED, DBnomics, the ECB and the fallbacks behind it.
 const YAHOO_DRIVERS: Record<string, string> = { dxy: 'DX-Y.NYB', us10y: '^TNX', spx: '^GSPC' };
 const MACRO_DRIVERS: Record<string, string> = { fed: 'DFEDTARU', ecb: 'ECBDFR', cpi: 'CPI_YOY' };
+// Valuation inputs. The CAPE reaches back further than the drivers because a percentile
+// is only as meaningful as the history it is taken against.
+const MACRO_VALUATION: Record<string, { id: string; from: string }> = {
+  reer:  { id: 'RBUSBIS',          from: '1990-01-01' },  // BIS real broad effective USD
+  de10y: { id: 'IRLTLT01DEM156N',  from: '1990-01-01' },  // German 10Y (OECD, monthly)
+  realY: { id: 'DFII10',           from: '1990-01-01' },  // US 10Y TIPS real yield, from 2003
+  cape:  { id: 'SHILLER_CAPE',     from: '1950-01-01' },
+};
 
 let cache: { body: unknown; ts: number } | null = null;
 
@@ -63,9 +71,9 @@ export async function GET(req: NextRequest) {
   const yahoo = async (sym: string): Promise<MonthPoint[]> => {
     try { return toMonthly(await fetchYahooChart(sym, from, to, '1mo')); } catch { return []; }
   };
-  const macro = async (id: string): Promise<MonthPoint[]> => {
+  const macro = async (id: string, fromIso = '1990-01-01'): Promise<MonthPoint[]> => {
     try {
-      const r = await fetch(`${req.nextUrl.origin}/api/macro?mode=history&id=${id}&from=1990-01-01`);
+      const r = await fetch(`${req.nextUrl.origin}/api/macro?mode=history&id=${id}&from=${fromIso}`);
       const j = await r.json() as { date: string; close: number }[];
       return Array.isArray(j) ? toMonthly(j) : [];
     } catch { return []; }
@@ -73,9 +81,11 @@ export async function GET(req: NextRequest) {
 
   const yahooIds = Object.keys(YAHOO_DRIVERS);
   const macroIds = Object.keys(MACRO_DRIVERS);
-  const [yd, md, eurusd, assets] = await Promise.all([
+  const valIds = Object.keys(MACRO_VALUATION);
+  const [yd, md, vd, eurusd, assets] = await Promise.all([
     inBatches(yahooIds, 3, id => yahoo(YAHOO_DRIVERS[id])),
     Promise.all(macroIds.map(id => macro(MACRO_DRIVERS[id]))),
+    Promise.all(valIds.map(k => macro(MACRO_VALUATION[k].id, MACRO_VALUATION[k].from))),
     yahoo('EURUSD=X'),
     inBatches(ASSETS, 6, async a => ({ ...a, series: await yahoo(a.symbol) })),
   ]);
@@ -83,15 +93,19 @@ export async function GET(req: NextRequest) {
   const drivers: Record<string, MonthPoint[]> = {};
   yahooIds.forEach((id, i) => { drivers[id] = yd[i]; });
   macroIds.forEach((id, i) => { drivers[id] = md[i]; });
+  const valuation: Record<string, MonthPoint[]> = {};
+  valIds.forEach((k, i) => { valuation[k] = vd[i]; });
 
   const body = {
     asOf: new Date().toISOString().slice(0, 10),
     drivers,
+    valuation,
     eurusd,
     assets,
     // Named, not hidden: a missing series removes a driver or an asset from the analysis.
     missing: [
       ...Object.entries(drivers).filter(([, s]) => s.length < 24).map(([id]) => id),
+      ...Object.entries(valuation).filter(([, s]) => s.length < 24).map(([id]) => id),
       ...assets.filter(a => a.series.length < 24).map(a => a.symbol),
     ],
   };
